@@ -732,6 +732,17 @@ class EarleyParser {
     return latest_states;
   }
 
+  /*! \brief Copy the current row's rule-call return links for byte-plan validation.
+   *
+   * Each pair contains the referenced rule and the exact parent ParserState that
+   * must be resumed when that rule completes. This is read-only introspection;
+   * matching continues to use the same Earley stack rather than a sidecar parser.
+   */
+  std::vector<std::pair<int32_t, ParserState>> GetLatestCompletableStates() const {
+    auto row = rule_id_to_completable_states_[rule_id_to_completable_states_.size() - 1];
+    return std::vector<std::pair<int32_t, ParserState>>(row.begin(), row.end());
+  }
+
   /*!
    * \brief Push one state to check if it can accept the token.
    * \param state The state to be pushed.

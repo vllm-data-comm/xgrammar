@@ -400,6 +400,31 @@ class GrammarCompiler(XGRObject):
             )
         )
 
+    def prepare_byte_grammar_value(
+        self,
+        grammar: Grammar,
+        *,
+        max_observer_nodes: int = 2000000,
+        experimental_unproven: bool = False,
+    ) -> Dict[str, Any]:
+        """Structured variant of :meth:`prepare_byte_grammar` without JSON transport.
+
+        Returns ``{"grammar": ..., "plan": ...}`` as ordinary Python containers.
+        The complete native byte plan and legacy string API are both preserved.
+        """
+        if not isinstance(grammar, Grammar):
+            raise TypeError("prepare_byte_grammar_value requires a Grammar object")
+        if type(max_observer_nodes) is not int or not 1 <= max_observer_nodes <= 10000000:
+            raise ValueError("max_observer_nodes must be in [1, 10000000]")
+        if type(experimental_unproven) is not bool:
+            raise TypeError("experimental_unproven must be a bool")
+        result = self._handle.prepare_byte_grammar_value(
+            grammar._handle, max_observer_nodes, experimental_unproven
+        )
+        if not isinstance(result, dict):
+            raise TypeError("native structured byte preparation must return a dict")
+        return result
+
     def compile_optimized_byte_grammar(
         self,
         grammar: Grammar,

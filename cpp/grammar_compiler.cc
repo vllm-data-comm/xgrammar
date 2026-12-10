@@ -564,6 +564,20 @@ bool GrammarMatcherForTokenMaskCache::GetTokenMaskWithFirstCharacterCheck(
         GetPossibleTokenIntervals(sorted_decoded_vocab, first_char_mask, possible_intervals);
   }
 
+  // A token-only state has no byte candidate interval. Native compilation
+  // handles this by accepting exactly the Token/ExcludeToken ID set. Preserve
+  // that path instead of indexing possible_intervals[0] or treating all token
+  // IDs as uncertain text; special/padding IDs remain outside sorted vocab.
+  if (possible_intervals.empty()) {
+    XGRAMMAR_DCHECK(possible_token_num == 0);
+    tmp_rejected_indices_.reserve(sorted_decoded_vocab.size());
+    for (size_t index = 0; index < sorted_decoded_vocab.size(); ++index) {
+      if (!std::binary_search(token_edge_accepted.begin(), token_edge_accepted.end(), index)) {
+        tmp_rejected_indices_.push_back(index);
+      }
+    }
+    return true;
+  }
   // Check if the type of the mask can be rejected.
   tmp_accepted_indices_.reserve(possible_token_num);
   bool fill_reject_indices =
@@ -1120,6 +1134,9 @@ class GrammarCompilerSub {
   std::string PrepareByteGrammar(
       const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
   );
+  picojson::value PrepareByteGrammarValue(
+      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+  );
   CompiledGrammar CompileOptimizedByteGrammar(
       const Grammar& grammar, const std::string& plan_json, bool experimental_unproven
   );
@@ -1287,6 +1304,11 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(
   };
 
   auto root_rule_id = compiled_grammar_impl->grammar->GetRootRuleId();
+  // StateEqualForCache deliberately ignores rule_start_pos. A nested root with
+  // a real non-tail continuation must not reuse a root-only final mask. The
+  // helper distinguishes that case from tail-only or unrelated recursion.
+  const bool root_can_have_parent =
+      RootNeedsParentlessMask(compiled_grammar_impl->grammar);
 
   for (int32_t rule_id = 0; rule_id < static_cast<int>(compiled_grammar_impl->grammar->NumRules());
        ++rule_id) {
@@ -1302,7 +1324,9 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(
       if (!rule_fsm->GetFsm().IsScanableState(i)) {
         continue;
       }
-      add_task_adaptive_token_mask(cur_stack_element, rule_id == root_rule_id);
+      add_task_adaptive_token_mask(
+          cur_stack_element, rule_id == root_rule_id && !root_can_have_parent
+      );
     }
   }
 
@@ -1319,7 +1343,7 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(
         *byte_plan,
         state.rule_id,
         state.element_id,
-        state.rule_id == root_rule_id
+        state.rule_id == root_rule_id && !root_can_have_parent
     );
     rule_level_cache_->AddByteCache(
         key, compiled_grammar_impl->adaptive_token_mask_cache.at(state)
@@ -1344,6 +1368,23 @@ std::string GrammarCompilerSub::PrepareByteGrammar(
   result["grammar_json"] = picojson::value(optimized.SerializeJSON());
   result["plan_json"] = picojson::value(plan.SerializeJSON());
   return picojson::value(result).serialize();
+}
+
+picojson::value GrammarCompilerSub::PrepareByteGrammarValue(
+    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+) {
+  XGRAMMAR_CHECK(max_threads_ >= 1 && max_threads_ <= 8 && !rule_level_cache_.has_value())
+      << "mixed byte compilation requires max_threads in [1, 8] and cache_enabled=False";
+  Grammar optimized = GrammarOptimizer::Apply(grammar);
+  auto plan = BuildByteCompilationPlan(
+      optimized, tokenizer_info_, max_observer_nodes, experimental_unproven
+  );
+  auto grammar_value = AutoSerializeJSONValue(optimized);
+  SerializeVersion::Apply(&grammar_value.get<picojson::object>());
+  picojson::object result;
+  result["grammar"] = std::move(grammar_value);
+  result["plan"] = plan.SerializeJSONValue();
+  return picojson::value(std::move(result));
 }
 
 CompiledGrammar GrammarCompilerSub::CompileOptimizedByteGrammar(
@@ -1685,6 +1726,15 @@ class GrammarCompiler::Impl {
     return no_cache_compiler_.PrepareByteGrammar(grammar, max_observer_nodes, experimental_unproven);
   }
 
+  picojson::value PrepareByteGrammarValue(
+      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+  ) {
+    XGRAMMAR_CHECK(!cache_enabled_) << "mixed byte compilation requires cache_enabled=False";
+    return no_cache_compiler_.PrepareByteGrammarValue(
+        grammar, max_observer_nodes, experimental_unproven
+    );
+  }
+
   CompiledGrammar CompileOptimizedByteGrammar(
       const Grammar& grammar, const std::string& plan_json, bool experimental_unproven
   ) {
@@ -1951,6 +2001,12 @@ std::string GrammarCompiler::PrepareByteGrammar(
     const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
 ) {
   return pimpl_->PrepareByteGrammar(grammar, max_observer_nodes, experimental_unproven);
+}
+
+picojson::value GrammarCompiler::PrepareByteGrammarValue(
+    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+) {
+  return pimpl_->PrepareByteGrammarValue(grammar, max_observer_nodes, experimental_unproven);
 }
 
 CompiledGrammar GrammarCompiler::CompileOptimizedByteGrammar(

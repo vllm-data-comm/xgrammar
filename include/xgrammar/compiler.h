@@ -19,6 +19,10 @@
 
 #include "xgrammar/exception.h"
 
+namespace picojson {
+class value;
+}
+
 namespace xgrammar {
 
 /*!
@@ -114,6 +118,13 @@ class GrammarCompiler {
    * experimental_unproven relaxes scope gates only for explicit offline diagnosis.
    */
   std::string PrepareByteGrammar(
+      const Grammar& grammar,
+      int64_t max_observer_nodes = 2000000,
+      bool experimental_unproven = false
+  );
+
+  /*! \brief Binding-only structured form of PrepareByteGrammar; same complete plan. */
+  picojson::value PrepareByteGrammarValue(
       const Grammar& grammar,
       int64_t max_observer_nodes = 2000000,
       bool experimental_unproven = false

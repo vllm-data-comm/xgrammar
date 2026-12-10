@@ -50,6 +50,175 @@ std::set<std::pair<int32_t, int32_t>> ScanableStates(const Grammar& grammar) {
   return states;
 }
 
+bool IsTailContinuation(const CompactFSMWithStartEnd& fsm, int32_t continuation) {
+  std::vector<int32_t> pending{continuation};
+  std::unordered_set<int32_t> visited;
+  bool reaches_end = false;
+  while (!pending.empty()) {
+    int32_t state = pending.back();
+    pending.pop_back();
+    if (!visited.insert(state).second) continue;
+    reaches_end |= fsm.IsEndState(state);
+    for (const auto& edge : fsm.GetFsm().GetEdges(state)) {
+      if (!edge.IsEpsilon()) return false;
+      pending.push_back(edge.target);
+    }
+  }
+  return reaches_end;
+}
+
+std::vector<ByteRuleCallPlan> BuildRuleCalls(const Grammar& grammar) {
+  std::vector<ByteRuleCallPlan> result;
+  std::vector<std::vector<int32_t>> dependencies(grammar->NumRules());
+  std::unordered_set<int32_t> nullable(
+      grammar->allow_empty_rule_ids.begin(), grammar->allow_empty_rule_ids.end()
+  );
+  for (int32_t caller = 0; caller < grammar->NumRules(); ++caller) {
+    const auto& fsm_info = grammar->per_rule_fsms[caller]->GetFsm();
+    const auto& fsm = fsm_info.GetFsm();
+    std::unordered_set<int32_t> reachable;
+    fsm_info.GetReachableStates(&reachable);
+    for (int32_t source = 0; source < fsm.NumStates(); ++source) {
+      if (!reachable.count(source)) continue;
+      const auto edges = fsm.GetEdges(source);
+      for (int32_t edge_index = 0; edge_index < edges.size(); ++edge_index) {
+        const auto& edge = edges[edge_index];
+        if (!edge.IsRuleRef() && !edge.IsRepeatRef()) continue;
+        ByteRuleCallPlan call;
+        call.caller_rule_id = caller;
+        call.source_state_id = source;
+        call.edge_kind = edge.min;
+        call.edge_target_state_id = edge.target;
+        call.return_state_id = edge.IsRepeatRef() ? source : edge.target;
+        call.continuation_is_tail = IsTailContinuation(fsm_info, edge.target);
+        int32_t callee;
+        if (edge.IsRuleRef()) {
+          callee = edge.GetRefRuleId();
+        } else {
+          auto repeat = fsm.GetRepeatEdgeInfo(edge.GetAuxIndex());
+          callee = repeat.RuleId();
+          call.repeat_lower = repeat.Lower();
+          call.repeat_upper = repeat.Upper();
+        }
+        call.callee_rule_id = callee;
+        call.nullable_callee = nullable.count(callee) != 0;
+        dependencies[caller].push_back(callee);
+        result.push_back(call);
+      }
+    }
+  }
+
+  // Tarjan SCC makes recursive direct/mutual calls explicit without a costly
+  // reachability search per edge. A self-edge is a cycle by construction.
+  std::vector<int32_t> index(grammar->NumRules(), -1), low = index, component = index;
+  std::vector<bool> on_stack(grammar->NumRules(), false);
+  std::vector<int32_t> stack;
+  int32_t next_index = 0, next_component = 0;
+  std::function<void(int32_t)> connect = [&](int32_t rule) {
+    index[rule] = low[rule] = next_index++;
+    stack.push_back(rule);
+    on_stack[rule] = true;
+    for (int32_t callee : dependencies[rule]) {
+      if (index[callee] == -1) {
+        connect(callee);
+        low[rule] = std::min(low[rule], low[callee]);
+      } else if (on_stack[callee]) {
+        low[rule] = std::min(low[rule], index[callee]);
+      }
+    }
+    if (low[rule] != index[rule]) return;
+    while (true) {
+      int32_t member = stack.back();
+      stack.pop_back();
+      on_stack[member] = false;
+      component[member] = next_component;
+      if (member == rule) break;
+    }
+    ++next_component;
+  };
+  for (int32_t rule = 0; rule < grammar->NumRules(); ++rule) {
+    if (index[rule] == -1) connect(rule);
+  }
+  for (auto& call : result) {
+    call.recursive = component[call.caller_rule_id] == component[call.callee_rule_id];
+  }
+  return result;
+}
+
+bool RequiresStackContract(const std::vector<ByteRuleCallPlan>& calls) {
+  return std::any_of(calls.begin(), calls.end(), [](const ByteRuleCallPlan& call) {
+    return call.recursive && !call.continuation_is_tail;
+  });
+}
+
+void ValidateRecursiveRuleScope(
+    const std::vector<ByteRuleCallPlan>& calls, bool experimental_unproven
+) {
+  for (const auto& call : calls) {
+    Require(
+        experimental_unproven || !call.recursive || call.edge_kind == -2,
+        "recursive RepeatRef remains outside the strict CFG proof"
+    );
+  }
+}
+
+std::vector<ByteStackObserver> BuildStackObservers(const Grammar& grammar) {
+  std::vector<ByteStackObserver> result;
+  int64_t observed = 0;
+  for (const auto& [rule, state] : ScanableStates(grammar)) {
+    ParserState initial(
+        rule, grammar->GetRule(rule).body_expr_id, state, ParserState::kNoPrevInputPos, 0
+    );
+    EarleyParser parser(grammar, initial);
+    ByteStackObserver observer;
+    observer.rule_id = rule;
+    observer.state_id = state;
+    observer.initial_completed = parser.IsCompleted();
+    observer.scanable_states = parser.GetLatestScanableStates();
+    for (const auto& [callee, parent] : parser.GetLatestCompletableStates()) {
+      observer.parent_links.push_back({callee, parent});
+    }
+    observed += observer.scanable_states.size() + observer.parent_links.size();
+    Require(observed <= kMaxObserverNodes, "initial stack observer limit exceeded");
+    result.push_back(std::move(observer));
+  }
+  return result;
+}
+
+bool SameParserState(const ParserState& left, const ParserState& right) {
+  return !(left < right) && !(right < left);
+}
+
+bool SameRuleCall(const ByteRuleCallPlan& left, const ByteRuleCallPlan& right) {
+  return left.caller_rule_id == right.caller_rule_id &&
+         left.source_state_id == right.source_state_id &&
+         left.callee_rule_id == right.callee_rule_id &&
+         left.edge_target_state_id == right.edge_target_state_id &&
+         left.return_state_id == right.return_state_id && left.edge_kind == right.edge_kind &&
+         left.repeat_lower == right.repeat_lower && left.repeat_upper == right.repeat_upper &&
+         left.nullable_callee == right.nullable_callee && left.recursive == right.recursive &&
+         left.continuation_is_tail == right.continuation_is_tail;
+}
+
+bool SameStackObserver(const ByteStackObserver& left, const ByteStackObserver& right) {
+  if (left.rule_id != right.rule_id || left.state_id != right.state_id ||
+      left.initial_completed != right.initial_completed ||
+      left.scanable_states.size() != right.scanable_states.size() ||
+      left.parent_links.size() != right.parent_links.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < left.scanable_states.size(); ++i) {
+    if (!SameParserState(left.scanable_states[i], right.scanable_states[i])) return false;
+  }
+  for (size_t i = 0; i < left.parent_links.size(); ++i) {
+    if (left.parent_links[i].callee_rule_id != right.parent_links[i].callee_rule_id ||
+        !SameParserState(left.parent_links[i].parent_state, right.parent_links[i].parent_state)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 std::set<int32_t> LookaheadIds(const Grammar& grammar) {
   std::set<int32_t> result;
   for (int32_t rule = 0; rule < grammar->NumRules(); ++rule) {
@@ -130,33 +299,25 @@ void ValidateOptimizedByteGrammar(const Grammar& grammar, bool experimental_unpr
   if (auto error = grammar->Validate()) throw std::invalid_argument(*error);
   Require(grammar->optimized, "an already optimized grammar is required");
   for (int32_t rule_id = 0; rule_id < grammar->NumRules(); ++rule_id) {
-    // These exclusions delimit the proved serving subset, not the native
-    // grammar representation. Diagnostic compilation retains all metadata and
-    // exercises the actual compiler so unsupported behavior remains observable.
+    // Dynamic dispatch, ID-domain edges, suffix/lazy and budgets use the same
+    // native matcher implementation after byte conjugation. Capture bytes and
+    // per-rule sampling temperature are a different public side-channel and
+    // deliberately remain outside the strict language/mask contract.
     if (experimental_unproven) continue;
     const auto& rule = grammar->GetRule(rule_id);
+    const auto* suffix = grammar->GetSuffixStopInfo(rule_id);
     Require(
-        grammar->GetSuffixStopInfo(rule_id) == nullptr, "suffix/capture metadata is unsupported"
+        suffix == nullptr || suffix->stop_capture_name.empty(),
+        "capture metadata is unsupported"
     );
-    Require(rule.max_tokens == -1 && rule.max_chars == -1, "rule budgets are unsupported");
     Require(
-        rule.capture_name.empty() && !rule.is_lazy && !rule.temperature.has_value(),
-        "capture, lazy, and temperature rules are unsupported"
-    );
-    auto type = grammar->GetGrammarExpr(rule.body_expr_id).type;
-    Require(
-        type != Grammar::Impl::GrammarExprType::kTagDispatch &&
-            type != Grammar::Impl::GrammarExprType::kTokenTagDispatch,
-        "tag dispatch is unsupported"
+        rule.capture_name.empty() && !rule.temperature.has_value(),
+        "capture and temperature rules are unsupported"
     );
   }
   auto check_edges = [&](const CompactFSM& fsm) {
     for (int32_t state = 0; state < fsm.NumStates(); ++state) {
       for (const auto& edge : fsm.GetEdges(state)) {
-        Require(
-            experimental_unproven || (!edge.IsToken() && !edge.IsExcludeToken()),
-            "explicit Token/ExcludeToken edges are unsupported"
-        );
         Require(
             edge.IsCharRange() || edge.IsEpsilon() || edge.IsRuleRef() || edge.IsRepeatRef() ||
                 edge.IsEOS() || edge.IsToken() || edge.IsExcludeToken(),
@@ -214,6 +375,9 @@ ByteCompilationPlan BuildByteCompilationPlan(
     interval.ranges.assign(ranges.begin(), ranges.end());
     plan.intervals.push_back(std::move(interval));
   }
+  plan.rule_calls = BuildRuleCalls(grammar);
+  ValidateRecursiveRuleScope(plan.rule_calls, experimental_unproven);
+  plan.stack_observers = BuildStackObservers(grammar);
   auto ids = LookaheadIds(grammar);
   if (!ids.empty()) {
     auto domain = BuildSuffixDomain(tokenizer, max_observer_nodes);
@@ -226,6 +390,46 @@ ByteCompilationPlan BuildByteCompilationPlan(
   }
   plan.ValidateAndIndex(grammar, tokenizer, experimental_unproven);
   return plan;
+}
+
+bool RootNeedsParentlessMask(const Grammar& grammar) {
+  const auto calls = BuildRuleCalls(grammar);
+  const int32_t root = grammar->GetRootRuleId();
+  std::vector<std::vector<int32_t>> forward(grammar->NumRules());
+  std::vector<std::vector<int32_t>> reverse(grammar->NumRules());
+  for (const auto& call : calls) {
+    forward[call.caller_rule_id].push_back(call.callee_rule_id);
+    reverse[call.callee_rule_id].push_back(call.caller_rule_id);
+  }
+  auto reachable_from = [&](int32_t source, const auto& edges) {
+    std::vector<bool> reached(grammar->NumRules(), false);
+    std::vector<int32_t> pending{source};
+    reached[source] = true;
+    while (!pending.empty()) {
+      int32_t rule = pending.back();
+      pending.pop_back();
+      for (int32_t next : edges[rule]) {
+        if (!reached[next]) {
+          reached[next] = true;
+          pending.push_back(next);
+        }
+      }
+    }
+    return reached;
+  };
+  const auto forward_reachable = reachable_from(root, forward);
+  const auto can_reach_root = reachable_from(root, reverse);
+  for (const auto& call : calls) {
+    // RepeatRef returns to its source with a dynamic repeat count, so only a
+    // RuleRef's explicit edge-target continuation can be classified as tail.
+    const bool can_return_with_continuation =
+        call.edge_kind == -4 || !call.continuation_is_tail;
+    if (can_return_with_continuation && forward_reachable[call.caller_rule_id] &&
+        can_reach_root[call.callee_rule_id]) {
+      return true;
+    }
+  }
+  return false;
 }
 
 void ByteCompilationPlan::ValidateAndIndex(
@@ -309,7 +513,7 @@ void ByteCompilationPlan::ValidateAndIndex(
         return edge.IsCharRange();
       });
       Require(
-          experimental_unproven && interval.possible_token_num == 0 && no_byte_edges,
+          interval.possible_token_num == 0 && no_byte_edges,
           "missing byte candidate intervals"
       );
     }
@@ -325,6 +529,53 @@ void ByteCompilationPlan::ValidateAndIndex(
       previous_end = range.second;
     }
     Require(count == interval.possible_token_num, "possible token count mismatch");
+  }
+
+  const auto expected_calls = BuildRuleCalls(grammar);
+  ValidateRecursiveRuleScope(expected_calls, experimental_unproven);
+  const bool requires_stack_contract = RequiresStackContract(expected_calls);
+  stack_observer_index.clear();
+  if (!HasStackContract()) {
+    // Legacy regular plans remain valid. An old diagnostic non-tail plan must
+    // never become strict merely because these optional fields defaulted empty.
+    Require(
+        !requires_stack_contract || experimental_unproven,
+        "non-tail recursion requires complete rule-call and initial-stack observers; rebuild"
+    );
+  } else {
+    Require(rule_calls.size() == expected_calls.size(), "rule-call contract coverage mismatch");
+    for (size_t i = 0; i < rule_calls.size(); ++i) {
+      Require(SameRuleCall(rule_calls[i], expected_calls[i]), "rule-call/return contract mismatch");
+    }
+    const auto expected_observers = BuildStackObservers(grammar);
+    Require(
+        stack_observers.size() == expected_observers.size(),
+        "initial-stack observer coverage mismatch"
+    );
+    int64_t observed = 0;
+    for (size_t i = 0; i < stack_observers.size(); ++i) {
+      const auto& observer = stack_observers[i];
+      Require(
+          observer.rule_id >= 0 && observer.rule_id < grammar->NumRules() &&
+              observer.state_id >= 0 && observer.state_id <= std::numeric_limits<int32_t>::max(),
+          "initial-stack observer state out of range"
+      );
+      Require(
+          stack_observer_index.emplace(StateKey(observer.rule_id, observer.state_id), i).second,
+          "duplicate initial-stack observer state"
+      );
+      Require(
+          expected_states.count(
+              {static_cast<int32_t>(observer.rule_id), static_cast<int32_t>(observer.state_id)}
+          ) != 0,
+          "initial-stack observer refers to an uncompiled state"
+      );
+      Require(
+          SameStackObserver(observer, expected_observers[i]), "initial-stack/return-link mismatch"
+      );
+      observed += observer.scanable_states.size() + observer.parent_links.size();
+      Require(observed <= kMaxObserverNodes, "initial stack observer limit exceeded");
+    }
   }
   auto ids = LookaheadIds(grammar);
   Require(observers.size() == ids.size(), "lookahead observer coverage mismatch");
@@ -369,6 +620,14 @@ const ByteIntervalPlan& ByteCompilationPlan::GetIntervals(int32_t rule_id, int32
   auto found = interval_index.find(StateKey(rule_id, state_id));
   Require(found != interval_index.end(), "missing candidate plan for current state");
   return intervals[found->second];
+}
+
+const ByteStackObserver& ByteCompilationPlan::GetStackObserver(
+    int32_t rule_id, int32_t state_id
+) const {
+  auto found = stack_observer_index.find(StateKey(rule_id, state_id));
+  Require(found != stack_observer_index.end(), "missing initial-stack observer");
+  return stack_observers[found->second];
 }
 
 std::pair<bool, bool> ByteCompilationPlan::Probe(
@@ -416,7 +675,12 @@ std::vector<ByteRuleCacheContext> BuildByteRuleCacheContexts(
   );
   std::vector<ByteRuleCacheContext> result(grammar->NumRules());
   for (int32_t entry = 0; entry < grammar->NumRules(); ++entry) {
-    std::string context = "scheme3-final-state-cache-v1";
+    // v2 admits non-tail recursion after validating its complete call/return
+    // and initial-stack contract. Never mix entries with legacy plans that did
+    // not carry that proof. The actual runtime parent stack is deliberately not
+    // serialized: continuation-dependent candidates remain uncertain and are
+    // resolved by GrammarMatcher against its concrete Earley stack.
+    std::string context = "scheme3-final-state-cache-v2";
     for (int byte = 0; byte < 256; ++byte) context.push_back(plan.ascii_mask[byte] ? 1 : 0);
     std::vector<int32_t> rules{entry};
     std::unordered_map<int32_t, int32_t> rule_ids{{entry, 0}};
@@ -433,6 +697,48 @@ std::vector<ByteRuleCacheContext> BuildByteRuleCacheContexts(
       std::unordered_map<int32_t, int32_t> state_ids{{fsm.GetStart(), 0}};
       CacheInteger(&context, nullable.count(rule_id));
       CacheInteger(&context, rule.is_exact_lookahead);
+      CacheInteger(&context, rule.max_tokens);
+      CacheInteger(&context, rule.max_chars);
+      CacheInteger(&context, rule.is_lazy);
+      const auto* suffix = grammar->GetSuffixStopInfo(rule_id);
+      CacheInteger(&context, suffix != nullptr);
+      if (suffix != nullptr) {
+        CacheInteger(&context, suffix->hidden_suffix_bytes);
+        CacheInteger(&context, suffix->hidden_stop_bytes);
+        CacheInteger(&context, suffix->body_rule_id >= 0 ? local_rule(suffix->body_rule_id) : -1);
+        CacheInteger(&context, suffix->marker_rule_id >= 0 ? local_rule(suffix->marker_rule_id) : -1);
+      }
+      // Dynamic string dispatch affects both the second-byte definite-accept
+      // optimization and the fallback parser. Cache canonical transported
+      // bytes, not grammar-global expression IDs. Token triggers and excludes
+      // stay in the token-ID domain and are part of the same semantic key.
+      const auto body = grammar->GetGrammarExpr(rule.body_expr_id);
+      CacheInteger(&context, static_cast<int32_t>(body.type));
+      if (body.type == Grammar::Impl::GrammarExprType::kTagDispatch) {
+        const auto dispatch = grammar->GetTagDispatch(body);
+        CacheInteger(&context, dispatch.loop_after_dispatch);
+        CacheInteger(&context, dispatch.tag_rule_pairs.size());
+        for (const auto& [tag, callee] : dispatch.tag_rule_pairs) {
+          CacheInteger(&context, tag.size());
+          context += tag;
+          CacheInteger(&context, local_rule(callee));
+        }
+        CacheInteger(&context, dispatch.excludes.size());
+        for (const auto& exclude : dispatch.excludes) {
+          CacheInteger(&context, exclude.size());
+          context += exclude;
+        }
+      } else if (body.type == Grammar::Impl::GrammarExprType::kTokenTagDispatch) {
+        const auto dispatch = grammar->GetTokenTagDispatch(body);
+        CacheInteger(&context, dispatch.loop_after_dispatch);
+        CacheInteger(&context, dispatch.trigger_rule_pairs.size());
+        for (const auto& [token_id, callee] : dispatch.trigger_rule_pairs) {
+          CacheInteger(&context, token_id);
+          CacheInteger(&context, local_rule(callee));
+        }
+        CacheInteger(&context, dispatch.excludes.size());
+        for (int32_t token_id : dispatch.excludes) CacheInteger(&context, token_id);
+      }
       // A missing lookahead differs from an initially completed observer.
       CacheInteger(&context, rule.lookahead_assertion_id != -1);
       if (rule.lookahead_assertion_id != -1) {
@@ -469,6 +775,12 @@ std::vector<ByteRuleCacheContext> BuildByteRuleCacheContexts(
             CacheInteger(&graph, local_rule(repeat.RuleId()));
             CacheInteger(&graph, repeat.Lower());
             CacheInteger(&graph, repeat.Upper());
+          } else if (edge.IsToken() || edge.IsExcludeToken()) {
+            const auto tokens = fsm.GetFsm().GetTokenEdgeInfo(edge.GetAuxIndex());
+            CacheInteger(&graph, tokens.Count());
+            for (int32_t i = 0; i < tokens.Count(); ++i) {
+              CacheInteger(&graph, tokens.TokenIds()[i]);
+            }
           } else {
             CacheInteger(&graph, edge.max);
           }
@@ -510,12 +822,21 @@ RuleLevelCache::ByteKey MakeByteRuleCacheKey(
   return {context.bytes, context.hash, std::move(state)};
 }
 
-std::string ByteCompilationPlan::SerializeJSON() const {
+picojson::value ByteCompilationPlan::SerializeJSONValue() const {
   auto value = AutoSerializeJSONValue(*this);
-  // Keep unbudgeted plans byte-compatible with their previous representation.
+  // Keep legacy plans byte-compatible when the corresponding feature is absent.
   if (utf8_start_bytes.empty()) value.get<picojson::object>().erase("utf8_start_bytes");
-  return value.serialize();
+  // Preserve the legacy transport byte-for-byte unless the newly admitted CFG
+  // scope actually needs the sidecar. Old readers can still import every grammar
+  // they previously supported; old non-tail diagnostics cannot enter strict mode.
+  if (!RequiresStackContract(rule_calls)) {
+    value.get<picojson::object>().erase("rule_calls");
+    value.get<picojson::object>().erase("stack_observers");
+  }
+  return value;
 }
+
+std::string ByteCompilationPlan::SerializeJSON() const { return SerializeJSONValue().serialize(); }
 
 std::shared_ptr<ByteCompilationPlan> ByteCompilationPlan::DeserializeJSON(const std::string& json) {
   Require(json.size() <= kMaxPlanBytes, "serialized plan exceeds 64 MiB");
@@ -527,6 +848,12 @@ std::shared_ptr<ByteCompilationPlan> ByteCompilationPlan::DeserializeJSON(const 
   auto& object = value.get<picojson::object>();
   if (!object.count("utf8_start_bytes")) {
     object["utf8_start_bytes"] = picojson::value(picojson::array{});
+  }
+  if (!object.count("rule_calls")) {
+    object["rule_calls"] = picojson::value(picojson::array{});
+  }
+  if (!object.count("stack_observers")) {
+    object["stack_observers"] = picojson::value(picojson::array{});
   }
   auto result = std::make_shared<ByteCompilationPlan>();
   if (auto error = AutoDeserializeJSONValue(result.get(), value, "ByteCompilationPlan")) {

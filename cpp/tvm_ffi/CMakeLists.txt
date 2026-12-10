@@ -33,7 +33,7 @@ if(TVM_FFI_INCLUDES)
   target_include_directories(xgrammar_bindings BEFORE PRIVATE ${TVM_FFI_INCLUDES})
 endif()
 target_link_libraries(xgrammar_bindings PRIVATE python_methods)
-target_link_libraries(xgrammar_bindings PRIVATE tvm_ffi::header tvm_ffi::shared)
+target_link_libraries(xgrammar_bindings PRIVATE tvm_ffi::header tvm_ffi::shared Python::Module)
 
 if(DEFINED SKBUILD_PROJECT_NAME)
   set(LIB_OUTPUT_DIRECTORY xgrammar)

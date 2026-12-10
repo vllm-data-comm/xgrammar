@@ -15,6 +15,7 @@
 #include <utility>
 #include <vector>
 
+#include "earley_parser.h"
 #include "grammar_functor.h"
 #include "grammar_impl.h"
 #include "support/json_serializer.h"
@@ -41,6 +42,39 @@ struct ByteLookaheadObserver {
   std::vector<ByteObserverNode> nodes;
 };
 
+// One physical RuleRef/RepeatRef edge. RuleRef resumes at edge.target; RepeatRef
+// resumes at its source with an incremented repeat count and may then follow the
+// edge target. These fields contain no byte labels and are conjugacy-invariant.
+struct ByteRuleCallPlan {
+  int64_t caller_rule_id = -1;
+  int64_t source_state_id = -1;
+  int64_t callee_rule_id = -1;
+  int64_t edge_target_state_id = -1;
+  int64_t return_state_id = -1;
+  int64_t edge_kind = -2;
+  int64_t repeat_lower = -1;
+  int64_t repeat_upper = -1;
+  bool nullable_callee = false;
+  bool recursive = false;
+  bool continuation_is_tail = false;
+};
+
+struct ByteParentLink {
+  int64_t callee_rule_id = -1;
+  ParserState parent_state;
+};
+
+// The exact parentless initial Earley row used by mask compilation. Non-root
+// uncertainty is resolved later by GrammarMatcher's real parent stack; these
+// observations prove the call/return ABI without adding a second runtime stack.
+struct ByteStackObserver {
+  int64_t rule_id = -1;
+  int64_t state_id = -1;
+  bool initial_completed = false;
+  std::vector<ParserState> scanable_states;
+  std::vector<ByteParentLink> parent_links;
+};
+
 struct ByteCompilationPlan {
   std::string format = "xgrammar-mixed-byte-plan-v1";
   int64_t vocab_size = 0;
@@ -52,20 +86,28 @@ struct ByteCompilationPlan {
   std::vector<int64_t> utf8_start_bytes;
   std::vector<ByteIntervalPlan> intervals;
   std::vector<ByteLookaheadObserver> observers;
+  // In-memory plans compute both arrays eagerly. Serialization preserves the
+  // legacy shape unless non-tail recursion requires this complete sidecar.
+  std::vector<ByteRuleCallPlan> rule_calls;
+  std::vector<ByteStackObserver> stack_observers;
 
   // Derived lookup data are deliberately not part of the transport representation.
   std::bitset<256> ascii_mask;
   std::optional<std::bitset<256>> utf8_start_mask;
   std::unordered_map<uint64_t, size_t> interval_index;
   std::unordered_map<int64_t, size_t> observer_index;
+  std::unordered_map<uint64_t, size_t> stack_observer_index;
 
   void ValidateAndIndex(
       const Grammar& grammar, const TokenizerInfo& tokenizer, bool experimental_unproven = false
   );
   const ByteIntervalPlan& GetIntervals(int32_t rule_id, int32_t state_id) const;
+  const ByteStackObserver& GetStackObserver(int32_t rule_id, int32_t state_id) const;
+  bool HasStackContract() const { return !rule_calls.empty() || !stack_observers.empty(); }
   std::pair<bool, bool> Probe(
       int32_t lookahead_id, const std::string& token, const std::vector<bool>& end_positions
   ) const;
+  picojson::value SerializeJSONValue() const;
   std::string SerializeJSON() const;
   static std::shared_ptr<ByteCompilationPlan> DeserializeJSON(const std::string& json);
 };
@@ -79,6 +121,10 @@ ByteCompilationPlan BuildByteCompilationPlan(
     int64_t max_observer_nodes,
     bool experimental_unproven = false
 );
+
+// Return whether a nested root can inherit a real byte continuation. Pure tail
+// recursion and unrelated recursive subrules do not weaken root-only masks.
+bool RootNeedsParentlessMask(const Grammar& grammar);
 
 // Build each dependency-closed rule context once. Global rule/state numbers,
 // source AST text and unrelated rules are excluded so different grammars can
@@ -124,6 +170,51 @@ XGRAMMAR_MEMBER_TABLE(
     &ByteLookaheadObserver::nodes
 );
 XGRAMMAR_MEMBER_TABLE(
+    ByteRuleCallPlan,
+    "caller_rule_id",
+    &ByteRuleCallPlan::caller_rule_id,
+    "source_state_id",
+    &ByteRuleCallPlan::source_state_id,
+    "callee_rule_id",
+    &ByteRuleCallPlan::callee_rule_id,
+    "edge_target_state_id",
+    &ByteRuleCallPlan::edge_target_state_id,
+    "return_state_id",
+    &ByteRuleCallPlan::return_state_id,
+    "edge_kind",
+    &ByteRuleCallPlan::edge_kind,
+    "repeat_lower",
+    &ByteRuleCallPlan::repeat_lower,
+    "repeat_upper",
+    &ByteRuleCallPlan::repeat_upper,
+    "nullable_callee",
+    &ByteRuleCallPlan::nullable_callee,
+    "recursive",
+    &ByteRuleCallPlan::recursive,
+    "continuation_is_tail",
+    &ByteRuleCallPlan::continuation_is_tail
+);
+XGRAMMAR_MEMBER_TABLE(
+    ByteParentLink,
+    "callee_rule_id",
+    &ByteParentLink::callee_rule_id,
+    "parent_state",
+    &ByteParentLink::parent_state
+);
+XGRAMMAR_MEMBER_TABLE(
+    ByteStackObserver,
+    "rule_id",
+    &ByteStackObserver::rule_id,
+    "state_id",
+    &ByteStackObserver::state_id,
+    "initial_completed",
+    &ByteStackObserver::initial_completed,
+    "scanable_states",
+    &ByteStackObserver::scanable_states,
+    "parent_links",
+    &ByteStackObserver::parent_links
+);
+XGRAMMAR_MEMBER_TABLE(
     ByteCompilationPlan,
     "format",
     &ByteCompilationPlan::format,
@@ -140,7 +231,11 @@ XGRAMMAR_MEMBER_TABLE(
     "intervals",
     &ByteCompilationPlan::intervals,
     "observers",
-    &ByteCompilationPlan::observers
+    &ByteCompilationPlan::observers,
+    "rule_calls",
+    &ByteCompilationPlan::rule_calls,
+    "stack_observers",
+    &ByteCompilationPlan::stack_observers
 );
 
 }  // namespace xgrammar

@@ -4,8 +4,11 @@
  * \brief TVM-FFI bindings for xgrammar.
  */
 
+#include <Python.h>
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/any.h>
+#include <tvm/ffi/container/array.h>
+#include <tvm/ffi/container/map.h>
 #include <tvm/ffi/error.h>
 #include <tvm/ffi/extra/stl.h>
 #include <tvm/ffi/string.h>
@@ -14,6 +17,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <variant>
@@ -22,6 +26,7 @@
 #include "../grammar_functor.h"
 #include "../json_schema_converter.h"
 #include "../regex_converter.h"
+#include "../support/json_serializer.h"
 #include "../support/utils.h"
 #include "../testing.h"
 #include "python_methods.h"
@@ -36,6 +41,96 @@ namespace xgrammar {
 // ----- Error handling -----
 
 // ----- Helpers: convert FFI types to/from xgrammar types -----
+
+static void PyObjectDecRef(PyObject* value) { Py_XDECREF(value); }
+using UniquePyObject = std::unique_ptr<PyObject, decltype(&PyObjectDecRef)>;
+
+struct PyGILStateGuard {
+  PyGILState_STATE state;
+  PyGILStateGuard() : state(PyGILState_Ensure()) {}
+  ~PyGILStateGuard() { PyGILState_Release(state); }
+};
+
+[[noreturn]] static void ThrowPythonError(const char* context) {
+  PyObject *type, *value, *traceback;
+  PyErr_Fetch(&type, &value, &traceback);
+  std::string message(context);
+  if (value != nullptr) {
+    PyObject* text = PyObject_Str(value);
+    if (text != nullptr) {
+      const char* utf8 = PyUnicode_AsUTF8(text);
+      if (utf8 != nullptr) message += ": " + std::string(utf8);
+      Py_DECREF(text);
+    }
+  }
+  Py_XDECREF(type);
+  Py_XDECREF(value);
+  Py_XDECREF(traceback);
+  PyErr_Clear();
+  TVM_FFI_THROW(RuntimeError) << message;
+}
+
+static PyObject* PicoJSONToPyObject(const picojson::value& value) {
+  if (value.is<picojson::null>()) Py_RETURN_NONE;
+  if (value.is<bool>()) return PyBool_FromLong(value.get<bool>());
+#ifdef PICOJSON_USE_INT64
+  if (value.is<int64_t>()) return PyLong_FromLongLong(value.get<int64_t>());
+#endif
+  if (value.is<double>()) return PyFloat_FromDouble(value.get<double>());
+  if (value.is<std::string>()) {
+    const auto& text = value.get<std::string>();
+    return PyUnicode_DecodeUTF8(text.data(), static_cast<Py_ssize_t>(text.size()), "strict");
+  }
+  if (value.is<picojson::array>()) {
+    const auto& input = value.get<picojson::array>();
+    UniquePyObject result(PyList_New(static_cast<Py_ssize_t>(input.size())), &PyObjectDecRef);
+    if (!result) ThrowPythonError("failed to allocate structured byte-plan list");
+    for (size_t i = 0; i < input.size(); ++i) {
+      UniquePyObject item(PicoJSONToPyObject(input[i]), &PyObjectDecRef);
+      if (!item) ThrowPythonError("failed to convert structured byte-plan list item");
+      PyList_SET_ITEM(result.get(), static_cast<Py_ssize_t>(i), item.release());
+    }
+    return result.release();
+  }
+  if (value.is<picojson::object>()) {
+    UniquePyObject result(PyDict_New(), &PyObjectDecRef);
+    if (!result) ThrowPythonError("failed to allocate structured byte-plan dict");
+    for (const auto& [key, item] : value.get<picojson::object>()) {
+      UniquePyObject key_object(
+          PyUnicode_DecodeUTF8(key.data(), static_cast<Py_ssize_t>(key.size()), "strict"),
+          &PyObjectDecRef
+      );
+      UniquePyObject item_object(PicoJSONToPyObject(item), &PyObjectDecRef);
+      if (!key_object || !item_object ||
+          PyDict_SetItem(result.get(), key_object.get(), item_object.get()) != 0) {
+        ThrowPythonError("failed to convert structured byte-plan dict item");
+      }
+    }
+    return result.release();
+  }
+  XGRAMMAR_UNREACHABLE();
+}
+
+static void DeleteOpaquePyObject(void* handle) {
+  PyGILStateGuard gil;
+  Py_DECREF(reinterpret_cast<PyObject*>(handle));
+}
+
+static ffi::Any PicoJSONToPyAny(const picojson::value& value) {
+  UniquePyObject result(PicoJSONToPyObject(value), &PyObjectDecRef);
+  if (!result) ThrowPythonError("failed to convert structured byte preparation");
+  TVMFFIObjectHandle handle = nullptr;
+  if (TVMFFIObjectCreateOpaque(
+          result.get(), kTVMFFIOpaquePyObject, &DeleteOpaquePyObject, &handle
+      ) != 0) {
+    TVM_FFI_THROW(RuntimeError) << "failed to retain structured Python result";
+  }
+  result.release();  // The opaque FFI object now owns the Python reference.
+  auto object = ffi::detail::ObjectUnsafe::ObjectPtrFromOwned<ffi::Object>(
+      static_cast<TVMFFIObject*>(handle)
+  );
+  return ffi::Any(ffi::ObjectRef(std::move(object)));
+}
 
 static std::string BytesToString(const tvm::ffi::Bytes& bytes) {
   std::string result(bytes.data(), bytes.size());
@@ -602,6 +697,18 @@ TVM_FFI_STATIC_INIT_BLOCK() {
                     grammar_ref.as<GrammarObj>()->value, max_nodes, experimental_unproven
                 )
             );
+            XGRAMMAR_FFI_TRY_END();
+          }
+      )
+      .def(
+          "prepare_byte_grammar_value",
+          [](GrammarCompilerObj* o, O grammar_ref, int64_t max_nodes, bool experimental_unproven) {
+            XGRAMMAR_FFI_TRY_BEGIN();
+            auto prepared = o->value.PrepareByteGrammarValue(
+                grammar_ref.as<GrammarObj>()->value, max_nodes, experimental_unproven
+            );
+            PyGILStateGuard gil;
+            return PicoJSONToPyAny(prepared);
             XGRAMMAR_FFI_TRY_END();
           }
       )
