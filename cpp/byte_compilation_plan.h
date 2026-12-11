@@ -122,6 +122,10 @@ ByteCompilationPlan BuildByteCompilationPlan(
     bool experimental_unproven = false
 );
 
+// Internal exhaustive oracle for C++ tests; not part of the public XGrammar API.
+void ValidateGeneralizedSuffixDomainTransitionsForTesting(const TokenizerInfo& tokenizer);
+void ValidateSuffixArrayDomainTransitionsForTesting(const TokenizerInfo& tokenizer);
+
 // Return whether a nested root can inherit a real byte continuation. Pure tail
 // recursion and unrelated recursive subrules do not weaken root-only masks.
 bool RootNeedsParentlessMask(const Grammar& grammar);

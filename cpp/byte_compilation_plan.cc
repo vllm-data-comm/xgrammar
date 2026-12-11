@@ -6,6 +6,9 @@
 #include "byte_compilation_plan.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -14,6 +17,7 @@
 #include <unordered_set>
 
 #include "earley_parser.h"
+#include "p3d_suffix_array_domain.h"
 #include "support/json_parse.h"
 
 namespace xgrammar {
@@ -258,10 +262,245 @@ std::vector<QueryNode> BuildSuffixDomain(const TokenizerInfo& tokenizer, int64_t
   return domain;
 }
 
+class EagerSuffixDomain {
+ public:
+  EagerSuffixDomain(const TokenizerInfo& tokenizer, int64_t limit)
+      : nodes_(BuildSuffixDomain(tokenizer, limit)) {}
+
+  std::vector<std::pair<uint8_t, int32_t>> Edges(int32_t node) const {
+    return {nodes_[node].edges.begin(), nodes_[node].edges.end()};
+  }
+  size_t Size() const { return nodes_.size(); }
+
+ private:
+  std::vector<QueryNode> nodes_;
+};
+
+// A generalized suffix automaton is an exact compressed oracle for every
+// substring of every non-stop vocabulary token. It proves the legacy eager
+// domain budget and serves the same right-extension transitions without
+// enumerating every token suffix. Parser state remains path-specific in
+// BuildObserver; only the vocabulary transition oracle is shared.
+class GeneralizedSuffixDomain {
+ public:
+  static bool Supports(const TokenizerInfo& tokenizer) {
+    int64_t total_bytes = 0;
+    for (const auto& entry : tokenizer.GetSortedDecodedVocab()) {
+      const auto& token = entry.second;
+      Require(token.size() <= 4096, "token exceeds the observer recursion depth limit");
+      total_bytes += static_cast<int64_t>(token.size());
+    }
+    // Four million input bytes keep state IDs and the diagnostic table below
+    // conservative limits. Larger vocabularies retain the exact eager path.
+    return total_bytes <= 4000000;
+  }
+
+  explicit GeneralizedSuffixDomain(const TokenizerInfo& tokenizer) {
+    const auto profile_start = std::chrono::steady_clock::now();
+    const auto& vocab = tokenizer.GetSortedDecodedVocab();
+    int64_t total_bytes = 0;
+    for (const auto& entry : vocab) {
+      const auto& token = entry.second;
+      Require(token.size() <= 4096, "token exceeds the observer recursion depth limit");
+      total_bytes += static_cast<int64_t>(token.size());
+    }
+    Require(total_bytes <= 4000000, "suffix automaton input exceeds the lazy-domain limit");
+    size_t table_size = 16;
+    const size_t target = std::max<size_t>(16, static_cast<size_t>(total_bytes) * 2);
+    while (table_size < target) table_size <<= 1;
+    table_.assign(table_size, Slot{});
+    mask_ = table_size - 1;
+    states_.reserve(static_cast<size_t>(total_bytes) * 2 + 1);
+    transitions_.reserve(static_cast<size_t>(total_bytes) * 2);
+    states_.push_back(State{});  // root: link=-1, length=0, first_edge=-1
+    for (const auto& entry : vocab) {
+      const auto& token = entry.second;
+      int32_t last = 0;
+      for (uint8_t byte : token) Extend(last, byte);
+      // No separators: resetting last=root prevents cross-token substrings.
+    }
+    int64_t distinct = 0;
+    for (size_t index = 1; index < states_.size(); ++index) {
+      const auto& state = states_[index];
+      Require(state.link >= 0, "suffix automaton suffix link is invalid");
+      distinct += state.length - states_[state.link].length;
+    }
+    domain_nodes_ = distinct + 1;
+    if (std::getenv("XGRAMMAR_P3D_PROFILE") != nullptr) {
+      const double ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - profile_start
+      ).count();
+      std::fprintf(
+          stderr, "P3D_GSAM states=%zu transitions=%zu slots=%zu domain_nodes=%lld constructor_ms=%.6f\n",
+          states_.size(), transitions_.size(), table_.size(),
+          static_cast<long long>(domain_nodes_), ms
+      );
+    }
+  }
+
+  int64_t DomainNodes() const { return domain_nodes_; }
+  size_t AutomatonStates() const { return states_.size(); }
+  size_t AutomatonTransitions() const { return transitions_.size(); }
+  size_t TransitionSlots() const { return table_.size(); }
+
+  std::vector<std::pair<uint8_t, int32_t>> Edges(int32_t state) const {
+    std::vector<std::pair<uint8_t, int32_t>> result;
+    for (int32_t edge = states_[state].first_edge; edge != -1; edge = transitions_[edge].next) {
+      result.emplace_back(transitions_[edge].byte, transitions_[edge].target);
+    }
+    std::sort(result.begin(), result.end(), [](const auto& left, const auto& right) {
+      return left.first < right.first;
+    });
+    return result;
+  }
+
+ private:
+  struct State {
+    int32_t link = -1;
+    int32_t length = 0;
+    int32_t first_edge = -1;
+  };
+  struct Transition {
+    int32_t target;
+    int32_t next;
+    uint8_t byte;
+  };
+  struct Slot {
+    uint32_t key = std::numeric_limits<uint32_t>::max();
+    int32_t transition = -1;
+  };
+
+  static uint32_t Hash(uint32_t value) {
+    value ^= value >> 16;
+    value *= 0x7feb352dU;
+    value ^= value >> 15;
+    value *= 0x846ca68bU;
+    value ^= value >> 16;
+    return value;
+  }
+
+  static uint32_t Key(int32_t from, uint8_t byte) {
+    return (static_cast<uint32_t>(from) << 8) | byte;
+  }
+
+  void Rehash(size_t requested_size) {
+    std::vector<Slot> old = std::move(table_);
+    table_.assign(requested_size, Slot{});
+    mask_ = requested_size - 1;
+    for (const auto& entry : old) {
+      if (entry.key == std::numeric_limits<uint32_t>::max()) continue;
+      size_t slot = Hash(entry.key) & mask_;
+      while (table_[slot].key != std::numeric_limits<uint32_t>::max()) {
+        slot = (slot + 1) & mask_;
+      }
+      table_[slot] = entry;
+    }
+  }
+
+  bool Insert(int32_t from, uint8_t byte, int32_t target, int32_t* existing) {
+    const uint32_t key = Key(from, byte);
+    if ((transitions_.size() + 1) * 10 >= table_.size() * 7) Rehash(table_.size() * 2);
+    size_t slot = Hash(key) & mask_;
+    while (true) {
+      auto& entry = table_[slot];
+      if (entry.key == key) {
+        *existing = transitions_[entry.transition].target;
+        return false;
+      }
+      if (entry.key == std::numeric_limits<uint32_t>::max()) {
+        const int32_t index = static_cast<int32_t>(transitions_.size());
+        transitions_.push_back(Transition{target, states_[from].first_edge, byte});
+        states_[from].first_edge = index;
+        entry.key = key;
+        entry.transition = index;
+        return true;
+      }
+      slot = (slot + 1) & mask_;
+    }
+  }
+
+  bool Redirect(int32_t from, uint8_t byte, int32_t expected, int32_t target) {
+    const uint32_t key = Key(from, byte);
+    size_t slot = Hash(key) & mask_;
+    while (table_[slot].key != std::numeric_limits<uint32_t>::max()) {
+      const auto& entry = table_[slot];
+      if (entry.key == key) {
+        auto& transition = transitions_[entry.transition];
+        if (transition.target != expected) return false;
+        transition.target = target;
+        return true;
+      }
+      slot = (slot + 1) & mask_;
+    }
+    return false;
+  }
+
+  void Extend(int32_t& last, uint8_t byte) {
+    const int32_t current = static_cast<int32_t>(states_.size());
+    states_.push_back(State{});
+    states_[current].length = states_[last].length + 1;
+    states_[current].link = 0;
+    int32_t parent = last;
+    int32_t next = -1;
+    while (parent != -1 && Insert(parent, byte, current, &next)) {
+      parent = states_[parent].link;
+    }
+    if (parent == -1) {
+      last = current;
+      return;
+    }
+    if (states_[parent].length + 1 == states_[next].length) {
+      states_[current].link = next;
+      last = current;
+      return;
+    }
+    const int32_t clone = static_cast<int32_t>(states_.size());
+    State clone_state = states_[next];
+    clone_state.length = states_[parent].length + 1;
+    clone_state.first_edge = -1;
+    states_.push_back(std::move(clone_state));
+    for (int32_t edge = states_[next].first_edge; edge != -1;) {
+      const int32_t following = transitions_[edge].next;
+      const uint8_t edge_byte = transitions_[edge].byte;
+      const int32_t edge_target = transitions_[edge].target;
+      int32_t ignored = -1;
+      Insert(clone, edge_byte, edge_target, &ignored);
+      edge = following;
+    }
+    states_[next].link = clone;
+    states_[current].link = clone;
+    while (parent != -1 && Redirect(parent, byte, next, clone)) {
+      parent = states_[parent].link;
+    }
+    last = current;
+  }
+
+  std::vector<State> states_;
+  std::vector<Transition> transitions_;
+  std::vector<Slot> table_;
+  size_t mask_ = 0;
+  int64_t domain_nodes_ = 1;
+};
+
+enum class DomainMode { kSuffixArray, kGSAM, kEager };
+
+DomainMode SelectedDomainMode() {
+  const char* mode = std::getenv("XGRAMMAR_P3D_DOMAIN_MODE");
+  if (mode == nullptr || std::string(mode) == "lazy" || std::string(mode) == "sa") {
+    return DomainMode::kSuffixArray;
+  }
+  if (std::string(mode) == "gsam") return DomainMode::kGSAM;
+  if (std::string(mode) == "eager") return DomainMode::kEager;
+  throw std::invalid_argument(
+      "mixed byte plan: XGRAMMAR_P3D_DOMAIN_MODE must be lazy/sa/gsam/eager"
+  );
+}
+
+template <typename Domain>
 ByteLookaheadObserver BuildObserver(
     const Grammar& grammar,
     int32_t lookahead_id,
-    const std::vector<QueryNode>& domain,
+    const Domain& domain,
     int64_t limit,
     int64_t* total_nodes
 ) {
@@ -276,7 +515,8 @@ ByteLookaheadObserver BuildObserver(
   std::function<void(int32_t, int32_t)> visit = [&](int32_t query_node, int32_t output_node) {
     // The native probe returns at the first completion; later bytes are never queried.
     if (result.nodes[output_node].completed) return;
-    for (const auto& [byte, query_child] : domain[query_node].edges) {
+    const auto edges = domain.Edges(query_node);
+    for (const auto& [byte, query_child] : edges) {
       if (!parser.Advance(byte)) {
         result.nodes[output_node].edges.emplace_back(byte, -1);
         continue;
@@ -292,7 +532,69 @@ ByteLookaheadObserver BuildObserver(
   visit(0, 0);
   return result;
 }
+
+template <typename Domain>
+void AppendObservers(
+    const Grammar& grammar,
+    const std::set<int32_t>& ids,
+    const Domain& domain,
+    int64_t limit,
+    ByteCompilationPlan* plan
+) {
+  int64_t total_nodes = 0;
+  for (int32_t id : ids) {
+    plan->observers.push_back(BuildObserver(grammar, id, domain, limit, &total_nodes));
+  }
+}
 }  // namespace
+
+void ValidateGeneralizedSuffixDomainTransitionsForTesting(const TokenizerInfo& tokenizer) {
+  EagerSuffixDomain eager(tokenizer, kMaxObserverNodes);
+  GeneralizedSuffixDomain compressed(tokenizer);
+  Require(compressed.DomainNodes() == static_cast<int64_t>(eager.Size()),
+          "generalized suffix automaton node-count mismatch");
+  std::vector<std::pair<int32_t, int32_t>> pending{{0, 0}};
+  size_t visited = 0;
+  while (!pending.empty()) {
+    const auto [eager_node, compressed_node] = pending.back();
+    pending.pop_back();
+    ++visited;
+    const auto eager_edges = eager.Edges(eager_node);
+    const auto compressed_edges = compressed.Edges(compressed_node);
+    Require(eager_edges.size() == compressed_edges.size(),
+            "generalized suffix automaton transition-count mismatch");
+    for (size_t index = 0; index < eager_edges.size(); ++index) {
+      Require(eager_edges[index].first == compressed_edges[index].first,
+              "generalized suffix automaton transition-label mismatch");
+      pending.emplace_back(eager_edges[index].second, compressed_edges[index].second);
+    }
+  }
+  Require(visited == eager.Size(), "generalized suffix automaton traversal mismatch");
+}
+
+void ValidateSuffixArrayDomainTransitionsForTesting(const TokenizerInfo& tokenizer) {
+  EagerSuffixDomain eager(tokenizer, kMaxObserverNodes);
+  suffix_array_detail::SuffixArrayDomain compressed(tokenizer);
+  Require(compressed.DomainNodes() == static_cast<int64_t>(eager.Size()),
+          "suffix array domain node-count mismatch");
+  std::vector<std::pair<int32_t, int32_t>> pending{{0, 0}};
+  size_t visited = 0;
+  while (!pending.empty()) {
+    const auto [eager_node, compressed_node] = pending.back();
+    pending.pop_back();
+    ++visited;
+    const auto eager_edges = eager.Edges(eager_node);
+    const auto compressed_edges = compressed.Edges(compressed_node);
+    Require(eager_edges.size() == compressed_edges.size(),
+            "suffix array domain transition-count mismatch");
+    for (size_t index = 0; index < eager_edges.size(); ++index) {
+      Require(eager_edges[index].first == compressed_edges[index].first,
+              "suffix array domain transition-label mismatch");
+      pending.emplace_back(eager_edges[index].second, compressed_edges[index].second);
+    }
+  }
+  Require(visited == eager.Size(), "suffix array domain traversal mismatch");
+}
 
 void ValidateOptimizedByteGrammar(const Grammar& grammar, bool experimental_unproven) {
   Require(!grammar.IsNull(), "missing grammar");
@@ -380,12 +682,39 @@ ByteCompilationPlan BuildByteCompilationPlan(
   plan.stack_observers = BuildStackObservers(grammar);
   auto ids = LookaheadIds(grammar);
   if (!ids.empty()) {
-    auto domain = BuildSuffixDomain(tokenizer, max_observer_nodes);
-    int64_t total_nodes = 0;
-    for (int32_t id : ids) {
-      plan.observers.push_back(
-          BuildObserver(grammar, id, domain, max_observer_nodes, &total_nodes)
-      );
+    const DomainMode mode = SelectedDomainMode();
+    if (mode == DomainMode::kEager) {
+      EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+      AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
+    } else if (mode == DomainMode::kGSAM) {
+      if (!GeneralizedSuffixDomain::Supports(tokenizer)) {
+        EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
+      } else {
+        GeneralizedSuffixDomain domain(tokenizer);
+        Require(
+            domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded"
+        );
+        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
+      }
+    } else if (!suffix_array_detail::SuffixArrayDomain::Supports(tokenizer)) {
+      EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+      AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
+    } else {
+      const auto profile_start = std::chrono::steady_clock::now();
+      {
+        suffix_array_detail::SuffixArrayDomain domain(tokenizer);
+        Require(
+            domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded"
+        );
+        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
+      }
+      if (std::getenv("XGRAMMAR_P3D_PROFILE") != nullptr) {
+        const double ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - profile_start
+        ).count();
+        std::fprintf(stderr, "P3D_SA total_domain_observer_destroy_ms=%.6f\n", ms);
+      }
     }
   }
   plan.ValidateAndIndex(grammar, tokenizer, experimental_unproven);
