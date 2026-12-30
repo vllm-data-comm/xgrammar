@@ -42,6 +42,11 @@ struct ByteLookaheadObserver {
   std::vector<ByteObserverNode> nodes;
 };
 
+struct ByteLookaheadFSMPlan {
+  int64_t lookahead_id = -1;
+  CompactFSMWithStartEnd fsm;
+};
+
 // One physical RuleRef/RepeatRef edge. RuleRef resumes at edge.target; RepeatRef
 // resumes at its source with an incremented repeat count and may then follow the
 // edge target. These fields contain no byte labels and are conjugacy-invariant.
@@ -86,6 +91,10 @@ struct ByteCompilationPlan {
   std::vector<int64_t> utf8_start_bytes;
   std::vector<ByteIntervalPlan> intervals;
   std::vector<ByteLookaheadObserver> observers;
+  std::vector<ByteLookaheadFSMPlan> lookahead_fsms;
+  // Zero selects an eager plan. A positive budget marks observers for native
+  // reconstruction from the receiving compiler's conjugated TokenizerInfo.
+  int64_t observer_node_limit = 0;
   // In-memory plans compute both arrays eagerly. Serialization preserves the
   // legacy shape unless non-tail recursion requires this complete sidecar.
   std::vector<ByteRuleCallPlan> rule_calls;
@@ -119,7 +128,18 @@ ByteCompilationPlan BuildByteCompilationPlan(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer,
     int64_t max_observer_nodes,
-    bool experimental_unproven = false
+    bool experimental_unproven = false,
+    bool defer_observers = false
+);
+void BuildLookaheadObservers(
+    const Grammar& grammar,
+    const TokenizerInfo& tokenizer,
+    int64_t max_observer_nodes,
+    ByteCompilationPlan* plan,
+    const std::vector<ByteLookaheadFSMPlan>* lookahead_fsms = nullptr
+);
+void MaterializeDeferredLookaheadObservers(
+    const Grammar& grammar, const TokenizerInfo& tokenizer, ByteCompilationPlan* plan
 );
 
 // Internal exhaustive oracle for C++ tests; not part of the public XGrammar API.
@@ -172,6 +192,13 @@ XGRAMMAR_MEMBER_TABLE(
     &ByteLookaheadObserver::initial_completed,
     "nodes",
     &ByteLookaheadObserver::nodes
+);
+XGRAMMAR_MEMBER_TABLE(
+    ByteLookaheadFSMPlan,
+    "lookahead_id",
+    &ByteLookaheadFSMPlan::lookahead_id,
+    "fsm",
+    &ByteLookaheadFSMPlan::fsm
 );
 XGRAMMAR_MEMBER_TABLE(
     ByteRuleCallPlan,
@@ -236,6 +263,10 @@ XGRAMMAR_MEMBER_TABLE(
     &ByteCompilationPlan::intervals,
     "observers",
     &ByteCompilationPlan::observers,
+    "lookahead_fsms",
+    &ByteCompilationPlan::lookahead_fsms,
+    "observer_node_limit",
+    &ByteCompilationPlan::observer_node_limit,
     "rule_calls",
     &ByteCompilationPlan::rule_calls,
     "stack_observers",

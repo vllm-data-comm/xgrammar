@@ -377,6 +377,7 @@ class GrammarCompiler(XGRObject):
         *,
         max_observer_nodes: int = 2000000,
         experimental_unproven: bool = False,
+        defer_observers: bool = False,
     ) -> str:
         """Export optimized Grammar and native scheme-3 compilation sidecars as JSON.
 
@@ -394,9 +395,11 @@ class GrammarCompiler(XGRObject):
             raise ValueError("max_observer_nodes must be in [1, 10000000]")
         if type(experimental_unproven) is not bool:
             raise TypeError("experimental_unproven must be a bool")
+        if type(defer_observers) is not bool:
+            raise TypeError("defer_observers must be a bool")
         return str(
             self._handle.prepare_byte_grammar(
-                grammar._handle, max_observer_nodes, experimental_unproven
+                grammar._handle, max_observer_nodes, experimental_unproven, defer_observers
             )
         )
 
@@ -406,6 +409,7 @@ class GrammarCompiler(XGRObject):
         *,
         max_observer_nodes: int = 2000000,
         experimental_unproven: bool = False,
+        defer_observers: bool = False,
     ) -> Dict[str, Any]:
         """Structured variant of :meth:`prepare_byte_grammar` without JSON transport.
 
@@ -418,8 +422,10 @@ class GrammarCompiler(XGRObject):
             raise ValueError("max_observer_nodes must be in [1, 10000000]")
         if type(experimental_unproven) is not bool:
             raise TypeError("experimental_unproven must be a bool")
+        if type(defer_observers) is not bool:
+            raise TypeError("defer_observers must be a bool")
         result = self._handle.prepare_byte_grammar_value(
-            grammar._handle, max_observer_nodes, experimental_unproven
+            grammar._handle, max_observer_nodes, experimental_unproven, defer_observers
         )
         if not isinstance(result, dict):
             raise TypeError("native structured byte preparation must return a dict")
@@ -434,8 +440,10 @@ class GrammarCompiler(XGRObject):
     ) -> CompiledGrammar:
         """Build native caches without reoptimizing a translated, sanitized Grammar.
 
-        Sidecars supply reference intervals, the permuted ASCII predicate and finite
-        native lookahead observations; they are not precomputed final token masks.
+        Sidecars supply reference intervals, the permuted ASCII predicate and
+        either native lookahead observations or their compact byte FSMs; they
+        are not precomputed final token masks. Deferred FSMs are expanded with
+        this compiler's TokenizerInfo before cache construction.
         With max_threads in [1, 8], state tasks may run in
         parallel over the same immutable inputs. The returned cache is complete;
         worker exceptions are propagated before a result can be returned.
