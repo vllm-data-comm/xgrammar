@@ -126,6 +126,23 @@ def test_fill_next_token_bitmask(
         assert rejected_sizes[-1] == expected_rejected_sizes[-1]
 
 
+def test_non_prefix_substring_does_not_hide_accepted_token_from_bitmask():
+    vocab = ["\r", "\r\n", "\r\r\n", "</s>"]
+    tokenizer_info = xgr.TokenizerInfo(vocab, stop_token_ids=[3])
+    matcher = _get_matcher_from_grammar_and_tokenizer_info(
+        r'root ::= "\r\r\n"', tokenizer_info, terminate_without_stop_token=True
+    )
+    token_bitmask = xgr.allocate_token_bitmask(1, tokenizer_info.vocab_size)
+    matcher.fill_next_token_bitmask(token_bitmask)
+    rejected_token_ids = _get_masked_tokens_from_bitmask(
+        token_bitmask, tokenizer_info.vocab_size
+    )
+
+    assert 2 not in rejected_token_ids
+    assert matcher.accept_token(2)
+    assert matcher.is_terminated()
+
+
 def test_token_operations():
     """Test accepting token and finding the next token mask."""
     vocab = [
