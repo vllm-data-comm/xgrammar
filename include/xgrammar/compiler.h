@@ -120,14 +120,16 @@ class GrammarCompiler {
   std::string PrepareByteGrammar(
       const Grammar& grammar,
       int64_t max_observer_nodes = 2000000,
-      bool experimental_unproven = false
+      bool experimental_unproven = false,
+      bool defer_observers = false
   );
 
   /*! \brief Binding-only structured form of PrepareByteGrammar; same complete plan. */
   picojson::value PrepareByteGrammarValue(
       const Grammar& grammar,
       int64_t max_observer_nodes = 2000000,
-      bool experimental_unproven = false
+      bool experimental_unproven = false,
+      bool defer_observers = false
   );
 
   /*! \brief Rebuild caches directly from a validated byte-translated optimized Grammar.

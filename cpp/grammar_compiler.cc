@@ -1132,10 +1132,16 @@ class GrammarCompilerSub {
   CompiledGrammar CompileGrammar(const std::string& ebnf_str, std::string root_rule_name);
 
   std::string PrepareByteGrammar(
-      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+      const Grammar& grammar,
+      int64_t max_observer_nodes,
+      bool experimental_unproven,
+      bool defer_observers
   );
   picojson::value PrepareByteGrammarValue(
-      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+      const Grammar& grammar,
+      int64_t max_observer_nodes,
+      bool experimental_unproven,
+      bool defer_observers
   );
   CompiledGrammar CompileOptimizedByteGrammar(
       const Grammar& grammar, const std::string& plan_json, bool experimental_unproven
@@ -1354,7 +1360,10 @@ CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(
 }
 
 std::string GrammarCompilerSub::PrepareByteGrammar(
-    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+    const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
 ) {
   XGRAMMAR_CHECK(max_threads_ >= 1 && max_threads_ <= 8 && !rule_level_cache_.has_value())
       << "mixed byte compilation requires max_threads in [1, 8] and cache_enabled=False";
@@ -1362,7 +1371,7 @@ std::string GrammarCompilerSub::PrepareByteGrammar(
   // Preparation stays sequential and exports exactly the same immutable plan.
   Grammar optimized = GrammarOptimizer::Apply(grammar);
   auto plan = BuildByteCompilationPlan(
-      optimized, tokenizer_info_, max_observer_nodes, experimental_unproven
+      optimized, tokenizer_info_, max_observer_nodes, experimental_unproven, defer_observers
   );
   picojson::object result;
   result["grammar_json"] = picojson::value(optimized.SerializeJSON());
@@ -1371,13 +1380,16 @@ std::string GrammarCompilerSub::PrepareByteGrammar(
 }
 
 picojson::value GrammarCompilerSub::PrepareByteGrammarValue(
-    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+    const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
 ) {
   XGRAMMAR_CHECK(max_threads_ >= 1 && max_threads_ <= 8 && !rule_level_cache_.has_value())
       << "mixed byte compilation requires max_threads in [1, 8] and cache_enabled=False";
   Grammar optimized = GrammarOptimizer::Apply(grammar);
   auto plan = BuildByteCompilationPlan(
-      optimized, tokenizer_info_, max_observer_nodes, experimental_unproven
+      optimized, tokenizer_info_, max_observer_nodes, experimental_unproven, defer_observers
   );
   auto grammar_value = AutoSerializeJSONValue(optimized);
   SerializeVersion::Apply(&grammar_value.get<picojson::object>());
@@ -1398,6 +1410,7 @@ CompiledGrammar GrammarCompilerSub::CompileOptimizedByteGrammar(
   XGRAMMAR_CHECK(!experimental_unproven || !rule_level_cache_.has_value())
       << "experimental_unproven compilation requires cache_enabled=False";
   auto plan = ByteCompilationPlan::DeserializeJSON(plan_json);
+  MaterializeDeferredLookaheadObservers(grammar, tokenizer_info_, plan.get());
   // Complete all derived indexes before workers receive the const shared plan.
   // Worker matchers and scratch vectors remain private to each state task.
   plan->ValidateAndIndex(grammar, tokenizer_info_, experimental_unproven);
@@ -1412,6 +1425,7 @@ std::string GrammarCompilerSub::InspectCompilation(
   std::shared_ptr<ByteCompilationPlan> plan;
   if (!plan_json.empty()) {
     plan = ByteCompilationPlan::DeserializeJSON(plan_json);
+    MaterializeDeferredLookaheadObservers(grammar, tokenizer_info_, plan.get());
     plan->ValidateAndIndex(grammar, tokenizer_info_, experimental_unproven);
   }
   std::vector<ByteStateTrace> traces;
@@ -1720,18 +1734,26 @@ class GrammarCompiler::Impl {
   CompiledGrammar CompileGrammar(const std::string& ebnf_str, std::string root_rule_name);
 
   std::string PrepareByteGrammar(
-      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+      const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
   ) {
     XGRAMMAR_CHECK(!cache_enabled_) << "mixed byte compilation requires cache_enabled=False";
-    return no_cache_compiler_.PrepareByteGrammar(grammar, max_observer_nodes, experimental_unproven);
+    return no_cache_compiler_.PrepareByteGrammar(
+        grammar, max_observer_nodes, experimental_unproven, defer_observers
+    );
   }
 
   picojson::value PrepareByteGrammarValue(
-      const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+      const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
   ) {
     XGRAMMAR_CHECK(!cache_enabled_) << "mixed byte compilation requires cache_enabled=False";
     return no_cache_compiler_.PrepareByteGrammarValue(
-        grammar, max_observer_nodes, experimental_unproven
+        grammar, max_observer_nodes, experimental_unproven, defer_observers
     );
   }
 
@@ -1998,15 +2020,25 @@ CompiledGrammar GrammarCompiler::CompileGrammar(
 }
 
 std::string GrammarCompiler::PrepareByteGrammar(
-    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+    const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
 ) {
-  return pimpl_->PrepareByteGrammar(grammar, max_observer_nodes, experimental_unproven);
+  return pimpl_->PrepareByteGrammar(
+      grammar, max_observer_nodes, experimental_unproven, defer_observers
+  );
 }
 
 picojson::value GrammarCompiler::PrepareByteGrammarValue(
-    const Grammar& grammar, int64_t max_observer_nodes, bool experimental_unproven
+    const Grammar& grammar,
+    int64_t max_observer_nodes,
+    bool experimental_unproven,
+    bool defer_observers
 ) {
-  return pimpl_->PrepareByteGrammarValue(grammar, max_observer_nodes, experimental_unproven);
+  return pimpl_->PrepareByteGrammarValue(
+      grammar, max_observer_nodes, experimental_unproven, defer_observers
+  );
 }
 
 CompiledGrammar GrammarCompiler::CompileOptimizedByteGrammar(

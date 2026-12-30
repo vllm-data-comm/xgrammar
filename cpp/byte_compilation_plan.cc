@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "earley_parser.h"
+#include "grammar_builder.h"
 #include "p3d_suffix_array_domain.h"
 #include "support/json_parse.h"
 
@@ -502,11 +503,36 @@ ByteLookaheadObserver BuildObserver(
     int32_t lookahead_id,
     const Domain& domain,
     int64_t limit,
-    int64_t* total_nodes
+    int64_t* total_nodes,
+    const ByteLookaheadFSMPlan* source
 ) {
-  // This is the native AST helper, including its observed UTF-8 behaviour. Do not
-  // replace it with a mathematically cleaner Unicode DFA under the strict contract.
-  EarleyParser parser(grammar, ParserState(-1, lookahead_id, 0, ParserState::kNoPrevInputPos, 0));
+  // Without a sidecar, use the native AST helper, including its observed UTF-8
+  // behaviour. A deferred sidecar supplies the equivalent compact byte FSM;
+  // both are queried against the receiving compiler's token suffix domain.
+  Grammar observer_grammar = grammar;
+  int32_t observer_rule_id = -1;
+  int32_t sequence_id = lookahead_id;
+  int32_t element_id = 0;
+  if (source != nullptr) {
+    GrammarBuilder builder(grammar);
+    int32_t empty = builder.AddEmptyStr();
+    observer_rule_id = builder.AddRule("__byte_lookahead", empty);
+    observer_grammar = builder.Get(grammar->GetRootRuleId());
+    observer_grammar->per_rule_fsms.resize(observer_rule_id + 1);
+    observer_grammar->per_rule_fsm_hashes.resize(observer_rule_id + 1);
+    observer_grammar->per_rule_fsm_new_state_ids.resize(observer_rule_id + 1);
+    observer_grammar->per_rule_fsms[observer_rule_id] = CompactFSMWithStartEndWithSize(
+        source->fsm,
+        static_cast<int32_t>(source->fsm.GetFsm().GetNumEdges()),
+        source->fsm.NumStates()
+    );
+    sequence_id = observer_grammar->GetRule(observer_rule_id).body_expr_id;
+    element_id = source->fsm.GetStart();
+  }
+  EarleyParser parser(
+      observer_grammar,
+      ParserState(observer_rule_id, sequence_id, element_id, ParserState::kNoPrevInputPos, 0)
+  );
   ByteLookaheadObserver result;
   result.lookahead_id = lookahead_id;
   result.initial_completed = parser.IsCompleted();
@@ -539,12 +565,32 @@ void AppendObservers(
     const std::set<int32_t>& ids,
     const Domain& domain,
     int64_t limit,
-    ByteCompilationPlan* plan
+    ByteCompilationPlan* plan,
+    const std::vector<ByteLookaheadFSMPlan>* sources
 ) {
   int64_t total_nodes = 0;
+  size_t index = 0;
   for (int32_t id : ids) {
-    plan->observers.push_back(BuildObserver(grammar, id, domain, limit, &total_nodes));
+    const ByteLookaheadFSMPlan* source = nullptr;
+    if (sources != nullptr) {
+      Require(index < sources->size(), "lookahead FSM coverage mismatch");
+      Require((*sources)[index].lookahead_id == id, "lookahead FSM coverage mismatch");
+      source = &(*sources)[index];
+    }
+    plan->observers.push_back(BuildObserver(grammar, id, domain, limit, &total_nodes, source));
+    ++index;
   }
+  Require(sources == nullptr || index == sources->size(), "lookahead FSM coverage mismatch");
+}
+
+std::vector<ByteLookaheadFSMPlan> BuildLookaheadFSMs(const Grammar& grammar) {
+  std::vector<ByteLookaheadFSMPlan> result;
+  for (int32_t id : LookaheadIds(grammar)) {
+    auto fsm = GrammarFSMBuilder::Sequence(grammar->GetGrammarExpr(id), grammar);
+    Require(fsm.has_value(), "lookahead cannot be compiled to a byte FSM");
+    result.push_back({id, fsm->ToCompact()});
+  }
+  return result;
 }
 }  // namespace
 
@@ -636,11 +682,63 @@ void ValidateOptimizedByteGrammar(const Grammar& grammar, bool experimental_unpr
   for (const auto& fsm : grammar->per_rule_fsms) check_edges(fsm->GetFsm().GetFsm());
 }
 
+void BuildLookaheadObservers(
+    const Grammar& grammar,
+    const TokenizerInfo& tokenizer,
+    int64_t max_observer_nodes,
+    ByteCompilationPlan* plan,
+    const std::vector<ByteLookaheadFSMPlan>* sources
+) {
+  auto ids = LookaheadIds(grammar);
+  if (ids.empty()) return;
+  const DomainMode mode = SelectedDomainMode();
+  if (mode == DomainMode::kEager) {
+    EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+    AppendObservers(grammar, ids, domain, max_observer_nodes, plan, sources);
+  } else if (mode == DomainMode::kGSAM) {
+    if (!GeneralizedSuffixDomain::Supports(tokenizer)) {
+      EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+      AppendObservers(grammar, ids, domain, max_observer_nodes, plan, sources);
+    } else {
+      GeneralizedSuffixDomain domain(tokenizer);
+      Require(domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded");
+      AppendObservers(grammar, ids, domain, max_observer_nodes, plan, sources);
+    }
+  } else if (!suffix_array_detail::SuffixArrayDomain::Supports(tokenizer)) {
+    EagerSuffixDomain domain(tokenizer, max_observer_nodes);
+    AppendObservers(grammar, ids, domain, max_observer_nodes, plan, sources);
+  } else {
+    const auto profile_start = std::chrono::steady_clock::now();
+    {
+      suffix_array_detail::SuffixArrayDomain domain(tokenizer);
+      Require(domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded");
+      AppendObservers(grammar, ids, domain, max_observer_nodes, plan, sources);
+    }
+    if (std::getenv("XGRAMMAR_P3D_PROFILE") != nullptr) {
+      const double ms = std::chrono::duration<double, std::milli>(
+          std::chrono::steady_clock::now() - profile_start
+      ).count();
+      std::fprintf(stderr, "P3D_SA total_domain_observer_destroy_ms=%.6f\n", ms);
+    }
+  }
+}
+
+void MaterializeDeferredLookaheadObservers(
+    const Grammar& grammar, const TokenizerInfo& tokenizer, ByteCompilationPlan* plan
+) {
+  if (plan->observer_node_limit == 0) return;
+  Require(plan->observers.empty(), "deferred observer plan must not contain observers");
+  const int64_t limit = plan->observer_node_limit;
+  BuildLookaheadObservers(grammar, tokenizer, limit, plan, &plan->lookahead_fsms);
+  plan->observer_node_limit = 0;
+}
+
 ByteCompilationPlan BuildByteCompilationPlan(
     const Grammar& grammar,
     const TokenizerInfo& tokenizer,
     int64_t max_observer_nodes,
-    bool experimental_unproven
+    bool experimental_unproven,
+    bool defer_observers
 ) {
   ValidateOptimizedByteGrammar(grammar, experimental_unproven);
   Require(
@@ -680,42 +778,11 @@ ByteCompilationPlan BuildByteCompilationPlan(
   plan.rule_calls = BuildRuleCalls(grammar);
   ValidateRecursiveRuleScope(plan.rule_calls, experimental_unproven);
   plan.stack_observers = BuildStackObservers(grammar);
-  auto ids = LookaheadIds(grammar);
-  if (!ids.empty()) {
-    const DomainMode mode = SelectedDomainMode();
-    if (mode == DomainMode::kEager) {
-      EagerSuffixDomain domain(tokenizer, max_observer_nodes);
-      AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
-    } else if (mode == DomainMode::kGSAM) {
-      if (!GeneralizedSuffixDomain::Supports(tokenizer)) {
-        EagerSuffixDomain domain(tokenizer, max_observer_nodes);
-        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
-      } else {
-        GeneralizedSuffixDomain domain(tokenizer);
-        Require(
-            domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded"
-        );
-        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
-      }
-    } else if (!suffix_array_detail::SuffixArrayDomain::Supports(tokenizer)) {
-      EagerSuffixDomain domain(tokenizer, max_observer_nodes);
-      AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
-    } else {
-      const auto profile_start = std::chrono::steady_clock::now();
-      {
-        suffix_array_detail::SuffixArrayDomain domain(tokenizer);
-        Require(
-            domain.DomainNodes() <= max_observer_nodes, "suffix domain node limit exceeded"
-        );
-        AppendObservers(grammar, ids, domain, max_observer_nodes, &plan);
-      }
-      if (std::getenv("XGRAMMAR_P3D_PROFILE") != nullptr) {
-        const double ms = std::chrono::duration<double, std::milli>(
-            std::chrono::steady_clock::now() - profile_start
-        ).count();
-        std::fprintf(stderr, "P3D_SA total_domain_observer_destroy_ms=%.6f\n", ms);
-      }
-    }
+  if (defer_observers && !LookaheadIds(grammar).empty()) {
+    plan.observer_node_limit = max_observer_nodes;
+    plan.lookahead_fsms = BuildLookaheadFSMs(grammar);
+  } else {
+    BuildLookaheadObservers(grammar, tokenizer, max_observer_nodes, &plan, nullptr);
   }
   plan.ValidateAndIndex(grammar, tokenizer, experimental_unproven);
   return plan;
@@ -907,7 +974,27 @@ void ByteCompilationPlan::ValidateAndIndex(
     }
   }
   auto ids = LookaheadIds(grammar);
-  Require(observers.size() == ids.size(), "lookahead observer coverage mismatch");
+  Require(
+      observer_node_limit >= 0 && observer_node_limit <= kMaxObserverNodes,
+      "invalid deferred observer node budget"
+  );
+  const bool deferred_observers = observer_node_limit > 0;
+  if (deferred_observers || !lookahead_fsms.empty()) {
+    Require(lookahead_fsms.size() == ids.size(), "lookahead FSM coverage mismatch");
+    size_t index = 0;
+    for (int32_t id : ids) {
+      Require(lookahead_fsms[index].lookahead_id == id, "lookahead FSM coverage mismatch");
+      ++index;
+    }
+  }
+  Require(
+      !deferred_observers || observers.empty(),
+      "deferred observer plan must not contain observers"
+  );
+  Require(
+      deferred_observers || observers.size() == ids.size(),
+      "lookahead observer coverage mismatch"
+  );
   observer_index.clear();
   int64_t total_nodes = 0;
   for (size_t index = 0; index < observers.size(); ++index) {
@@ -1155,6 +1242,8 @@ picojson::value ByteCompilationPlan::SerializeJSONValue() const {
   auto value = AutoSerializeJSONValue(*this);
   // Keep legacy plans byte-compatible when the corresponding feature is absent.
   if (utf8_start_bytes.empty()) value.get<picojson::object>().erase("utf8_start_bytes");
+  if (lookahead_fsms.empty()) value.get<picojson::object>().erase("lookahead_fsms");
+  if (observer_node_limit == 0) value.get<picojson::object>().erase("observer_node_limit");
   // Preserve the legacy transport byte-for-byte unless the newly admitted CFG
   // scope actually needs the sidecar. Old readers can still import every grammar
   // they previously supported; old non-tail diagnostics cannot enter strict mode.
@@ -1183,6 +1272,12 @@ std::shared_ptr<ByteCompilationPlan> ByteCompilationPlan::DeserializeJSON(const 
   }
   if (!object.count("stack_observers")) {
     object["stack_observers"] = picojson::value(picojson::array{});
+  }
+  if (!object.count("observer_node_limit")) {
+    object["observer_node_limit"] = picojson::value(static_cast<int64_t>(0));
+  }
+  if (!object.count("lookahead_fsms")) {
+    object["lookahead_fsms"] = picojson::value(picojson::array{});
   }
   auto result = std::make_shared<ByteCompilationPlan>();
   if (auto error = AutoDeserializeJSONValue(result.get(), value, "ByteCompilationPlan")) {

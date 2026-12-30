@@ -690,11 +690,18 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       )
       .def(
           "prepare_byte_grammar",
-          [](GrammarCompilerObj* o, O grammar_ref, int64_t max_nodes, bool experimental_unproven) {
+          [](GrammarCompilerObj* o,
+             O grammar_ref,
+             int64_t max_nodes,
+             bool experimental_unproven,
+             bool defer_observers) {
             XGRAMMAR_FFI_TRY_BEGIN();
             return ffi::String(
                 o->value.PrepareByteGrammar(
-                    grammar_ref.as<GrammarObj>()->value, max_nodes, experimental_unproven
+                    grammar_ref.as<GrammarObj>()->value,
+                    max_nodes,
+                    experimental_unproven,
+                    defer_observers
                 )
             );
             XGRAMMAR_FFI_TRY_END();
@@ -702,10 +709,17 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       )
       .def(
           "prepare_byte_grammar_value",
-          [](GrammarCompilerObj* o, O grammar_ref, int64_t max_nodes, bool experimental_unproven) {
+          [](GrammarCompilerObj* o,
+             O grammar_ref,
+             int64_t max_nodes,
+             bool experimental_unproven,
+             bool defer_observers) {
             XGRAMMAR_FFI_TRY_BEGIN();
             auto prepared = o->value.PrepareByteGrammarValue(
-                grammar_ref.as<GrammarObj>()->value, max_nodes, experimental_unproven
+                grammar_ref.as<GrammarObj>()->value,
+                max_nodes,
+                experimental_unproven,
+                defer_observers
             );
             PyGILStateGuard gil;
             return PicoJSONToPyAny(prepared);
